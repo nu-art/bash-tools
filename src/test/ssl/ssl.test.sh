@@ -8,11 +8,11 @@ import "${MAIN_SOURCE_FOLDER}/ssl/ssl.sh"
 before_each() {
   TMP_SSL_TEST_DIR="${TEST_DIST_FOLDER}/.tmp-ssl"
   mkdir -p "$TMP_SSL_TEST_DIR"
-  rm -f "$TMP_SSL_TEST_DIR"/*.key "$TMP_SSL_TEST_DIR"/*.crt
+  rm -f "$TMP_SSL_TEST_DIR"/*.key "$TMP_SSL_TEST_DIR"/*.crt "$TMP_SSL_TEST_DIR"/*.identity
 }
 
 after_each() {
-  rm -f "$TMP_SSL_TEST_DIR"/*.key "$TMP_SSL_TEST_DIR"/*.crt
+  rm -f "$TMP_SSL_TEST_DIR"/*.key "$TMP_SSL_TEST_DIR"/*.crt "$TMP_SSL_TEST_DIR"/*.identity
   rm -rf "$TMP_SSL_TEST_DIR"
 }
 
@@ -105,13 +105,13 @@ test_ssl_ensure_cert_skips_generation_when_exists() {
   local key_path="$TMP_SSL_TEST_DIR/existing.key"
   local cert_path="$TMP_SSL_TEST_DIR/existing.crt"
   
-  # Generate first time
-  ssl.generate_cert "$key_path" "$cert_path" 365
+  # Generate first time via ensure_cert (writes identity sidecar)
+  ssl.ensure_cert "$key_path" "$cert_path" 365
   local first_key_hash first_cert_hash
   first_key_hash="$(md5sum "$key_path" 2>/dev/null | cut -d' ' -f1 || md5 -q "$key_path" 2>/dev/null)"
   first_cert_hash="$(md5sum "$cert_path" 2>/dev/null | cut -d' ' -f1 || md5 -q "$cert_path" 2>/dev/null)"
   
-  # Ensure again (should not regenerate)
+  # Ensure again with same config (should not regenerate)
   ssl.ensure_cert "$key_path" "$cert_path" 365
   
   local second_key_hash second_cert_hash
@@ -217,5 +217,142 @@ test_ssl_trust_cert_validates_cert_path() {
 test_ssl_trust_cert_validates_empty_path() {
   # Test that trust_cert validates empty path
   expect.run "ssl.trust_cert \"\" 2>&1" to.fail.with 1 ""
+}
+
+# ============================================================================
+# Identity Tests
+# ============================================================================
+
+test_ssl_compute_identity_is_deterministic() {
+  local id1 id2
+  id1="$(_ssl.compute_identity "localhost" "127.0.0.1" "*.localhost" "beamz.localhost")"
+  id2="$(_ssl.compute_identity "localhost" "127.0.0.1" "*.localhost" "beamz.localhost")"
+  expect "$id1" to.equal "$id2"
+}
+
+test_ssl_compute_identity_sorts_sans() {
+  local id1 id2
+  id1="$(_ssl.compute_identity "localhost" "zebra.dev" "alpha.dev" "mid.dev")"
+  id2="$(_ssl.compute_identity "localhost" "alpha.dev" "mid.dev" "zebra.dev")"
+  expect "$id1" to.equal "$id2"
+}
+
+test_ssl_compute_identity_differs_by_cn() {
+  local id1 id2
+  id1="$(_ssl.compute_identity "localhost" "127.0.0.1")"
+  id2="$(_ssl.compute_identity "example.dev" "127.0.0.1")"
+  expect "$id1" to.not.equal "$id2"
+}
+
+test_ssl_compute_identity_differs_by_san() {
+  local id1 id2
+  id1="$(_ssl.compute_identity "localhost" "127.0.0.1")"
+  id2="$(_ssl.compute_identity "localhost" "127.0.0.1" "*.localhost")"
+  expect "$id1" to.not.equal "$id2"
+}
+
+test_ssl_ensure_cert_writes_identity_file() {
+  local key_path="$TMP_SSL_TEST_DIR/ident.key"
+  local cert_path="$TMP_SSL_TEST_DIR/ident.crt"
+  local identity_path="$TMP_SSL_TEST_DIR/ident.identity"
+  
+  ssl.ensure_cert "$key_path" "$cert_path" 365 "localhost" "127.0.0.1"
+  
+  expect.run "[[ -f \"$identity_path\" ]]" to.return 0
+}
+
+test_ssl_ensure_cert_identity_content_matches_config() {
+  local key_path="$TMP_SSL_TEST_DIR/ident2.key"
+  local cert_path="$TMP_SSL_TEST_DIR/ident2.crt"
+  local identity_path="$TMP_SSL_TEST_DIR/ident2.identity"
+  
+  ssl.ensure_cert "$key_path" "$cert_path" 365 "localhost" "127.0.0.1" "*.localhost"
+  
+  local stored expected
+  stored="$(cat "$identity_path")"
+  expected="$(_ssl.compute_identity "localhost" "127.0.0.1" "*.localhost")"
+  expect "$stored" to.equal "$expected"
+}
+
+test_ssl_cert_matches_config_returns_true_when_matching() {
+  local key_path="$TMP_SSL_TEST_DIR/match.key"
+  local cert_path="$TMP_SSL_TEST_DIR/match.crt"
+  
+  ssl.ensure_cert "$key_path" "$cert_path" 365 "localhost" "127.0.0.1"
+  
+  expect.run "ssl.cert_matches_config \"$cert_path\" \"localhost\" \"127.0.0.1\"" to.return 0
+}
+
+test_ssl_cert_matches_config_returns_false_when_cn_differs() {
+  local key_path="$TMP_SSL_TEST_DIR/mismatch-cn.key"
+  local cert_path="$TMP_SSL_TEST_DIR/mismatch-cn.crt"
+  
+  ssl.ensure_cert "$key_path" "$cert_path" 365 "localhost" "127.0.0.1"
+  
+  expect.run "ssl.cert_matches_config \"$cert_path\" \"example.dev\" \"127.0.0.1\"" to.return 1
+}
+
+test_ssl_cert_matches_config_returns_false_when_san_differs() {
+  local key_path="$TMP_SSL_TEST_DIR/mismatch-san.key"
+  local cert_path="$TMP_SSL_TEST_DIR/mismatch-san.crt"
+  
+  ssl.ensure_cert "$key_path" "$cert_path" 365 "localhost" "127.0.0.1"
+  
+  expect.run "ssl.cert_matches_config \"$cert_path\" \"localhost\" \"127.0.0.1\" \"*.localhost\"" to.return 1
+}
+
+test_ssl_cert_matches_config_returns_false_when_no_identity_file() {
+  local key_path="$TMP_SSL_TEST_DIR/no-ident.key"
+  local cert_path="$TMP_SSL_TEST_DIR/no-ident.crt"
+  
+  ssl.generate_cert "$key_path" "$cert_path" 365
+  
+  expect.run "ssl.cert_matches_config \"$cert_path\" \"localhost\"" to.return 1
+}
+
+test_ssl_ensure_cert_regenerates_when_config_changes() {
+  local key_path="$TMP_SSL_TEST_DIR/reconfig.key"
+  local cert_path="$TMP_SSL_TEST_DIR/reconfig.crt"
+  
+  ssl.ensure_cert "$key_path" "$cert_path" 365 "localhost" "127.0.0.1"
+  local first_cert_hash
+  first_cert_hash="$(md5sum "$cert_path" 2>/dev/null | cut -d' ' -f1 || md5 -q "$cert_path" 2>/dev/null)"
+  
+  # Ensure again with different SAN — should regenerate
+  ssl.ensure_cert "$key_path" "$cert_path" 365 "localhost" "127.0.0.1" "*.localhost"
+  local second_cert_hash
+  second_cert_hash="$(md5sum "$cert_path" 2>/dev/null | cut -d' ' -f1 || md5 -q "$cert_path" 2>/dev/null)"
+  
+  expect "$first_cert_hash" to.not.equal "$second_cert_hash"
+}
+
+test_ssl_ensure_cert_treats_system_as_keychain_not_san() {
+  local key_path="$TMP_SSL_TEST_DIR/keychain-arg.key"
+  local cert_path="$TMP_SSL_TEST_DIR/keychain-arg.crt"
+  local identity_path="$TMP_SSL_TEST_DIR/keychain-arg.identity"
+
+  ssl.ensure_cert "$key_path" "$cert_path" 365 "localhost" "system" "127.0.0.1"
+
+  local stored expected
+  stored="$(cat "$identity_path")"
+  expected="$(_ssl.compute_identity "localhost" "127.0.0.1")"
+  expect "$stored" to.equal "$expected"
+}
+
+test_ssl_ensure_cert_updates_identity_after_regen() {
+  local key_path="$TMP_SSL_TEST_DIR/update-ident.key"
+  local cert_path="$TMP_SSL_TEST_DIR/update-ident.crt"
+  local identity_path="$TMP_SSL_TEST_DIR/update-ident.identity"
+  
+  ssl.ensure_cert "$key_path" "$cert_path" 365 "localhost" "127.0.0.1"
+  local first_identity
+  first_identity="$(cat "$identity_path")"
+  
+  # Change config → identity should update
+  ssl.ensure_cert "$key_path" "$cert_path" 365 "localhost" "127.0.0.1" "*.localhost"
+  local second_identity
+  second_identity="$(cat "$identity_path")"
+  
+  expect "$first_identity" to.not.equal "$second_identity"
 }
 

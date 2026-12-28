@@ -213,6 +213,82 @@ _ssl.parse_config() {
   return 0
 }
 
+## @function: _ssl.identity_path(cert_path)
+##
+## @description: Derives the identity sidecar file path from a certificate path
+##
+## @param: $1 - Path to certificate file
+##
+## @return: Path to the identity file (replaces cert extension with .identity)
+_ssl.identity_path() {
+  local cert_path="$1"
+  echo "${cert_path%.*}.identity"
+}
+
+## @function: _ssl.compute_identity(cn, san_entries...)
+##
+## @description: Computes a deterministic identity string from certificate config.
+##               Captures the domain coverage (CN + sorted SANs) as a canonical key.
+##
+## @param: $1 - Common Name (CN)
+## @param: $2+ - SAN entries (DNS names or IP addresses)
+##
+## @return: Canonical identity string: "cn|san1,san2,san3" (SANs sorted alphabetically)
+_ssl.compute_identity() {
+  local cn="$1"
+  shift
+  local san_entries=("$@")
+
+  local sorted_sans=""
+  if [[ ${#san_entries[@]} -gt 0 ]]; then
+    sorted_sans="$(printf '%s\n' "${san_entries[@]}" | sort | tr '\n' ',' | sed 's/,$//')"
+  fi
+
+  echo "${cn}|${sorted_sans}"
+}
+
+## @function: _ssl.write_identity(cert_path, cn, san_entries...)
+##
+## @description: Writes the config identity sidecar file alongside a certificate
+##
+## @param: $1 - Path to certificate file
+## @param: $2 - Common Name (CN)
+## @param: $3+ - SAN entries
+##
+## @return: null
+_ssl.write_identity() {
+  local cert_path="$1"
+  local cn="$2"
+  shift 2
+  local san_entries=("$@")
+
+  local identity_file
+  identity_file="$(_ssl.identity_path "$cert_path")"
+
+  local identity
+  identity="$(_ssl.compute_identity "$cn" "${san_entries[@]}")"
+
+  echo "$identity" > "$identity_file"
+  log.debug "Wrote certificate identity: $identity -> $identity_file"
+}
+
+## @function: _ssl.read_stored_identity(cert_path)
+##
+## @description: Reads the stored identity from a certificate's sidecar file
+##
+## @param: $1 - Path to certificate file
+##
+## @return: Stored identity string, or empty if no identity file exists
+_ssl.read_stored_identity() {
+  local cert_path="$1"
+  local identity_file
+  identity_file="$(_ssl.identity_path "$cert_path")"
+
+  if [[ -f "$identity_file" ]]; then
+    cat "$identity_file"
+  fi
+}
+
 # ============================================================================
 # Public Functions
 # ============================================================================
@@ -290,15 +366,17 @@ ssl.generate_cert() {
 
 
 
-## @function: ssl.ensure_cert(key_path, cert_path, days?, cn?, san_array?)
+## @function: ssl.ensure_cert(key_path, cert_path, days?, cn?, keychain_type?, san_array?)
 ##
-## @description: Lazy certificate generation - only generates if files don't exist or are expired
+## @description: Lazy certificate generation - only generates if files don't exist,
+##               config identity changed, or certificate is expired/expiring
 ##
 ## @param: $1 - Path to private key file
 ## @param: $2 - Path to certificate file
 ## @param: $3 - Optional number of days validity (default: 365)
 ## @param: $4 - Optional Common Name (CN) for the certificate (default: localhost)
-## @param: $5+ - Optional Subject Alternative Names (SAN) - pass multiple DNS/IP names as additional arguments
+## @param: $5 - Optional keychain type if exactly "login" or "system" (default: login). Remaining args are SAN.
+## @param: $6+ - Optional Subject Alternative Names (SAN) - pass multiple DNS/IP names as additional arguments
 ##
 ## @return: null
 ssl.ensure_cert() {
@@ -306,40 +384,57 @@ ssl.ensure_cert() {
   local cert_path="$2"
   local days="${3:-365}"
   local cn="${4:-localhost}"
+  local keychain_type="login"
   shift 4
+  if [[ "${1:-}" == "login" || "${1:-}" == "system" ]]; then
+    keychain_type="$1"
+    shift
+  fi
   local san_entries=("$@")
 
-  # Check if certificate files exist using building block API
   if ssl.has_cert "$cert_path" && [[ -f "$key_path" ]]; then
-    # Check if certificate is expired or expiring soon (within 30 days)
-    if ! ssl.is_cert_expired_or_expiring "$cert_path" 30; then
-      log.debug "SSL certificate already exists and is valid: $cert_path"
+    local needs_regen=false
+    local regen_reason=""
+
+    if ! ssl.cert_matches_config "$cert_path" "$cn" "${san_entries[@]}"; then
+      needs_regen=true
+      regen_reason="config changed (domains/CN mismatch)"
+    elif ssl.is_cert_expired_or_expiring "$cert_path" 30; then
+      needs_regen=true
+      regen_reason="expired or expiring within 30 days"
+    fi
+
+    if [[ "$needs_regen" == false ]]; then
+      log.debug "SSL certificate already exists, matches config, and is valid: $cert_path"
       return 0
     fi
-    
-    # Certificate is expired or expiring soon - remove old certificate and key
-    log.info "Certificate is expired or expiring soon: $cert_path"
+
+    log.info "Certificate needs regeneration: $regen_reason"
     log.info "Removing old certificate and key files..."
-    
-    # Untrust the old certificate before deleting (using building block API)
-    ssl.untrust_cert "$cert_path"
-    
-    # Remove old files - throw error if removal fails
+
+    ssl.untrust_cert "$cert_path" "$keychain_type"
+
+    local identity_file
+    identity_file="$(_ssl.identity_path "$cert_path")"
+
     if ! rm -f "$key_path"; then
       error.throw "Failed to remove old key file: $key_path" 1
     fi
     log.debug "Removed old key file: $key_path"
-    
+
     if ! rm -f "$cert_path"; then
       error.throw "Failed to remove old certificate file: $cert_path" 1
     fi
     log.debug "Removed old certificate file: $cert_path"
-    
+
+    rm -f "$identity_file"
+    log.debug "Removed old identity file: $identity_file"
+
     log.info "Generating new certificate..."
   fi
 
-  # Generate certificate with SAN entries - this will throw an error if it fails
   ssl.generate_cert "$key_path" "$cert_path" "$days" "$cn" "${san_entries[@]}"
+  _ssl.write_identity "$cert_path" "$cn" "${san_entries[@]}"
 }
 
 
@@ -361,6 +456,40 @@ ssl.has_cert() {
     return 0
   fi
   
+  return 1
+}
+
+
+## @function: ssl.cert_matches_config(cert_path, cn, san_entries...)
+##
+## @description: Checks whether an existing certificate's stored identity matches the given config.
+##               Uses the .identity sidecar file for comparison — no openssl introspection needed.
+##
+## @param: $1 - Path to certificate file
+## @param: $2 - Common Name (CN)
+## @param: $3+ - SAN entries
+##
+## @return: 0 if identity matches, 1 if mismatch or no stored identity
+ssl.cert_matches_config() {
+  local cert_path="$1"
+  local cn="$2"
+  shift 2
+  local san_entries=("$@")
+
+  local stored_identity
+  stored_identity="$(_ssl.read_stored_identity "$cert_path")"
+
+  if [[ -z "$stored_identity" ]]; then
+    return 1
+  fi
+
+  local current_identity
+  current_identity="$(_ssl.compute_identity "$cn" "${san_entries[@]}")"
+
+  if [[ "$stored_identity" == "$current_identity" ]]; then
+    return 0
+  fi
+
   return 1
 }
 
@@ -856,27 +985,22 @@ _ssl.untrust_cert_macos() {
     keychain_name="login keychain"
   fi
 
-  # Get SHA-1 fingerprint to uniquely identify this certificate
   local cert_fingerprint
   cert_fingerprint="$(_ssl.get_cert_fingerprint "$cert_path")"
-  
+
   log.info "Removing certificate from macOS $keychain_name: $cert_path (fingerprint: ${cert_fingerprint:0:8}...)"
+  local delete_status=0
   if [[ "$keychain_type" == "system" ]]; then
     log.info "⚠️  This requires administrator privileges (sudo)"
-  fi
-  
-  # Remove certificate from keychain by fingerprint
-  if [[ "$keychain_type" == "system" ]]; then
-    if ! sudo security delete-certificate -Z "$cert_fingerprint" "$keychain" 2>&1; then
-      error.throw "Failed to remove certificate from system keychain: $cert_path (fingerprint: ${cert_fingerprint:0:8}...)" 1
-    fi
-    log.info "✅ Certificate untrusted successfully from $keychain_name"
+    sudo security delete-certificate -Z "$cert_fingerprint" "$keychain" 2>&1 || delete_status=$?
   else
-    if ! security delete-certificate -Z "$cert_fingerprint" "$keychain" 2>&1; then
-      error.throw "Failed to remove certificate from login keychain: $cert_path (fingerprint: ${cert_fingerprint:0:8}...)" 1
-    fi
-    log.info "✅ Certificate untrusted successfully from $keychain_name"
+    security delete-certificate -Z "$cert_fingerprint" "$keychain" 2>&1 || delete_status=$?
   fi
+  if [[ "$delete_status" -ne 0 ]]; then
+    log.debug "Certificate was not in $keychain_name (or could not be deleted); continuing"
+    return 0
+  fi
+  log.info "✅ Certificate untrusted successfully from $keychain_name"
 }
 
 
@@ -909,9 +1033,9 @@ _ssl.untrust_cert_linux() {
     error.throw "CA certificates directory does not exist: $ca_cert_dir" 1
   fi
 
-  # Remove certificate from CA directory (requires sudo)
   if [[ ! -f "$ca_cert_path" ]]; then
-    error.throw "Certificate not found in CA bundle: $ca_cert_path" 1
+    log.debug "Certificate is not in the CA bundle; skip untrust: $ca_cert_path"
+    return 0
   fi
 
   if ! sudo rm -f "$ca_cert_path" 2>&1; then
